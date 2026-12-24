@@ -1,0 +1,233 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intune-psadt4-pipeline.local/schemas/app-metadata.v1.schema.json",
+  "title": "Intune PSADT v4 Application Metadata Schema v1",
+  "description": "Deterministic per-application manifest for packaging, VM validation, and Microsoft Intune Win32 deployment.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "appId",
+    "vendor",
+    "name",
+    "version",
+    "psadtVersion",
+    "sourceDiscovery",
+    "packaging",
+    "deployment",
+    "detection",
+    "governance"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "appId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "vendor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "psadtVersion": {
+      "type": "string",
+      "pattern": "^4\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9._-]+)?$"
+    },
+    "sourceDiscovery": {
+      "type": "object",
+      "required": ["method", "source", "verificationStatus"],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["winget", "vendor-portal", "msi-extract", "manual"]
+        },
+        "packageIdentifier": {
+          "type": "string"
+        },
+        "installerFileName": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[A-Fa-f0-9]{64}$"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Authoritative URL, WinGet package ID, or vendor KB/installer reference."
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["unverified-placeholder", "winget-manifest", "vendor-doc", "vm-verified"]
+        },
+        "lastVerifiedDate": {
+          "type": "string",
+          "format": "date"
+        }
+      }
+    },
+    "packaging": {
+      "type": "object",
+      "required": [
+        "entryScript",
+        "installCommand",
+        "uninstallCommand",
+        "commandSource",
+        "commandVerificationStatus"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "entryScript": {
+          "type": "string",
+          "default": "Invoke-AppDeployToolkit.ps1"
+        },
+        "installCommand": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uninstallCommand": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commandSource": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source where install/uninstall switches or PSADT arguments were obtained or verified."
+        },
+        "commandVerificationStatus": {
+          "type": "string",
+          "enum": ["unverified-placeholder", "winget-manifest", "vendor-doc", "vm-verified"]
+        },
+        "psadtDeployMode": {
+          "type": "string",
+          "enum": ["Silent", "NonInteractive", "Interactive"],
+          "default": "Silent"
+        },
+        "closeApps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "required": [
+        "installBehavior",
+        "allowAvailableUninstall",
+        "deviceRestartBehavior"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "installBehavior": {
+          "type": "string",
+          "enum": ["system", "user"]
+        },
+        "allowAvailableUninstall": {
+          "type": "boolean"
+        },
+        "deviceRestartBehavior": {
+          "type": "string",
+          "enum": [
+            "basedOnReturnCode",
+            "allow",
+            "force",
+            "suppress"
+          ]
+        },
+        "returnCodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["returnCode", "type"],
+            "additionalProperties": false,
+            "properties": {
+              "returnCode": {
+                "type": "integer"
+              },
+              "type": {
+                "type": "string",
+                "enum": ["success", "softReboot", "hardReboot", "retry", "notInstalled"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "detection": {
+      "type": "object",
+      "required": [
+        "method",
+        "registryPath",
+        "registrySource",
+        "registryVerificationStatus"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["registry", "file", "msi", "script"]
+        },
+        "registryPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "registryValueName": {
+          "type": "string"
+        },
+        "expectedOperator": {
+          "type": "string",
+          "enum": ["exists", "notExists", "equal", "greaterThanOrEqual", "versionGreaterThanOrEqual"]
+        },
+        "expectedValue": {
+          "type": "string"
+        },
+        "check32BitOn64System": {
+          "type": "boolean",
+          "default": false
+        },
+        "registrySource": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source of the registry path/key (e.g., VM registry capture, WinGet ARP entry, vendor docs)."
+        },
+        "registryVerificationStatus": {
+          "type": "string",
+          "enum": ["unverified-placeholder", "winget-manifest", "vendor-doc", "vm-verified"]
+        }
+      }
+    },
+    "governance": {
+      "type": "object",
+      "required": ["ring", "owner"],
+      "additionalProperties": false,
+      "properties": {
+        "ring": {
+          "type": "string",
+          "enum": ["pilot", "broad", "prod", "retired"]
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

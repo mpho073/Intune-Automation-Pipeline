@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intune-psadt4-pipeline.local/schemas/apps-queue.v1.schema.json",
+  "title": "Intune PSADT v4 Pipeline Queue Schema v1",
+  "description": "Desired-state and observed-state contract for config/apps-queue.json across Phases 1 through 5.",
+  "type": "object",
+  "required": ["schemaVersion", "apps"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "updatedAt": {
+      "type": "string"
+    },
+    "apps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "wingetId",
+          "version",
+          "folderName",
+          "deploymentContext",
+          "installBehavior"
+        ],
+        "properties": {
+          "wingetId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._+-]+$"
+          },
+          "name": { "type": "string" },
+          "version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "folderName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "deploymentContext": {
+            "type": "string",
+            "enum": ["system", "user"]
+          },
+          "installBehavior": {
+            "type": "string",
+            "enum": ["system", "user"]
+          },
+          "deploymentContextExceptionReason": {
+            "type": "string"
+          },
+          "vmVerified": {
+            "type": "boolean"
+          },
+          "baseline": {
+            "type": "object",
+            "required": [
+              "deploymentContext",
+              "silentMode",
+              "uninstallStrategy",
+              "detectionStrategy",
+              "status"
+            ],
+            "properties": {
+              "deploymentContext": { "type": "string", "enum": ["system", "user"] },
+              "silentMode": { "type": "string", "enum": ["Silent", "NonInteractive"] },
+              "silentInstallArgs": { "type": "string" },
+              "uninstallStrategy": {
+                "type": "string",
+                "enum": [
+                  "msiProductCode",
+                  "registeredUninstallString",
+                  "installedRelativePath",
+                  "bundleComponentMsis",
+                  "cachedBundleExe"
+                ]
+              },
+              "uninstallArgs": { "type": "string" },
+              "detectionStrategy": {
+                "type": "string",
+                "enum": ["registry", "file", "registryDisplayName", "msi"]
+              },
+              "detectionTarget": { "type": "string" },
+              "requiresVmEvidence": { "type": "boolean" },
+              "status": {
+                "type": "string",
+                "enum": ["candidate", "research-candidate", "vm-verified"]
+              },
+              "notes": { "type": "string" }
+            }
+          },
+          "discovery": {
+            "type": "object",
+            "properties": {
+              "status": { "type": "string" },
+              "proposedFolderName": { "type": "string" },
+              "manifestMetadata": {
+                "type": "object",
+                "properties": {
+                  "packageVersion": { "type": "string" }
+                }
+              }
+            }
+          },
+          "downloadedArtifact": {
+            "type": "object",
+            "properties": {
+              "version": { "type": "string" },
+              "scope": { "type": "string", "enum": ["machine", "user"] },
+              "fileName": { "type": "string" },
+              "filePath": { "type": "string" },
+              "sha256": { "type": "string", "pattern": "^[A-Fa-f0-9]{64}$" }
+            }
+          },
+          "installCommand": {
+            "type": "object",
+            "properties": {
+              "commandLine": { "type": "string" },
+              "source": { "type": "string" }
+            }
+          },
+          "uninstallCommand": {
+            "type": "object",
+            "properties": {
+              "commandLine": { "type": "string" },
+              "source": { "type": "string" },
+              "requiresArtifactResolution": { "type": "boolean" },
+              "vmVerified": { "type": "boolean" },
+              "verificationStatus": { "type": "string" }
+            }
+          },
+          "detection": {
+            "type": "object",
+            "properties": {
+              "method": { "type": "string" },
+              "registryPath": { "type": "string" },
+              "path": { "type": "string" },
+              "matchDisplayName": { "type": "string" },
+              "valueName": { "type": "string" },
+              "expectedVersion": { "type": "string" },
+              "requiresArtifactResolution": { "type": "boolean" }
+            }
+          },
+          "intuneWinPackage": {
+            "type": "object",
+            "properties": {
+              "fileName": { "type": "string" },
+              "filePath": { "type": "string" },
+              "sha256": { "type": "string", "pattern": "^[A-Fa-f0-9]{64}$" },
+              "wrapperContentSha256": { "type": "string", "pattern": "^[A-Fa-f0-9]{64}$" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
