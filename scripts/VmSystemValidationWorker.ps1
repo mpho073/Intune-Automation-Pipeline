@@ -34,8 +34,18 @@ function Invoke-SystemPackage {
         $Process.Refresh()
         if ($null -eq $Process.ExitCode) { throw "$Mode process did not return an exit code." }
         return [PSCustomObject]@{ exitCode = [int]$Process.ExitCode; processSid = $Owner.Sid }
+    } catch {
+        if (-not $Process.HasExited) {
+            $NoticePath = Join-Path (Split-Path $InputPath) 'uncertain.json'
+            $NoticeTemp = "$NoticePath.tmp"
+            [IO.File]::WriteAllText($NoticeTemp, ([PSCustomObject]@{
+                mode = $Mode; processId = $Process.Id; error = $_.Exception.Message
+            } | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+            Move-Item -LiteralPath $NoticeTemp -Destination $NoticePath -Force
+            $Process.WaitForExit()
+        }
+        throw
     } finally {
-        if (-not $Process.HasExited) { $Process.Kill(); $Process.WaitForExit() }
         $Process.Dispose()
     }
 }
@@ -75,9 +85,38 @@ function Get-ActiveInstallerProcesses {
     }
 }
 
+function Format-ActiveInstallerDetails {
+    param([object[]]$Processes)
+    @($Processes | ForEach-Object {
+        $ProcessPath = '<unavailable>'
+        $PathProperty = $_.PSObject.Properties['Path']
+        if ($null -ne $PathProperty) {
+            try {
+                if (-not [string]::IsNullOrWhiteSpace([string]$PathProperty.Value)) {
+                    $ProcessPath = [string]$PathProperty.Value
+                }
+            } catch {
+                $ProcessPath = '<unavailable: process path could not be read>'
+            }
+        }
+        "$($_.ProcessName) PID=$($_.Id) Path=$ProcessPath"
+    }) -join ', '
+}
+
 function Invoke-SystemValidationStage {
     param($InputData)
     if ($InputData.mode -notin @('Install', 'Uninstall')) { throw "Unsupported validation mode '$($InputData.mode)'." }
+    $UninstallSettleSeconds = 30
+    if ($InputData.mode -eq 'Uninstall') {
+        $Property = $InputData.PSObject.Properties['uninstallSettleTimeoutSeconds']
+        if ($null -ne $Property) {
+            $UninstallSettleSeconds = 0
+            if ($null -eq $Property.Value -or -not [int]::TryParse([string]$Property.Value, [ref]$UninstallSettleSeconds) -or
+                $UninstallSettleSeconds -lt 1 -or $UninstallSettleSeconds -gt 900) {
+                throw 'uninstallSettleTimeoutSeconds must be a whole number between 1 and 900.'
+            }
+        }
+    }
     $CommandIdentity = Get-SystemIdentity
     $Command = Invoke-SystemPackage -StageDir $InputData.stageDir -Entry $InputData.entry -Mode $InputData.mode -WaitSeconds ([int]$InputData.timeoutSeconds)
     $CheckIdentity = Get-SystemIdentity
@@ -90,7 +129,7 @@ function Invoke-SystemValidationStage {
             Start-Sleep -Seconds 1
         } while ((Get-Date) -lt $Deadline)
         if ($Active.Count -ne 0 -or $MsiActive) {
-            $Details = @($Active | ForEach-Object { "$($_.ProcessName) PID=$($_.Id)" }) -join ', '
+            $Details = Format-ActiveInstallerDetails -Processes $Active
             throw "Install processes remained active after the settle timeout. Processes=[$Details]; MSI execution active=$MsiActive."
         }
         Start-Sleep -Seconds 2
@@ -109,7 +148,7 @@ function Invoke-SystemValidationStage {
         }
     }
     $CleanLocation = ([string]$InputData.installLocation).TrimEnd('\')
-    $Deadline = (Get-Date).AddSeconds(30)
+    $Deadline = (Get-Date).AddSeconds($UninstallSettleSeconds)
     do {
         $StillPresent = Test-Path -LiteralPath $InputData.registryPath -ErrorAction Stop
         $Active = @(Get-ActiveInstallerProcesses -InstallLocation $CleanLocation)
@@ -118,8 +157,8 @@ function Invoke-SystemValidationStage {
         Start-Sleep -Seconds 2
     } while ((Get-Date) -lt $Deadline)
     if ($Active.Count -ne 0 -or $MsiActive) {
-        $Details = @($Active | ForEach-Object { "$($_.ProcessName) PID=$($_.Id)" }) -join ', '
-        throw "Uninstall processes remained active after the cleanup timeout. Processes=[$Details]; MSI execution active=$MsiActive."
+        $Details = Format-ActiveInstallerDetails -Processes $Active
+        throw "Uninstall processes remained active after the cleanup timeout ($UninstallSettleSeconds seconds). Processes=[$Details]; MSI execution active=$MsiActive."
     }
     return [PSCustomObject]@{
         ExitCode = $Command.exitCode; RegPresentAfterUnin = $StillPresent

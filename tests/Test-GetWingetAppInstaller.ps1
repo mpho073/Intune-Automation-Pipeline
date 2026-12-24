@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 function Assert-True {
@@ -106,11 +106,37 @@ function Invoke-Phase2 {
 try {
     & {
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$null)
+        foreach ($Name in @('Get-PropertyValue', 'Test-ArtifactBoundDiagnosticDetection')) {
+            $Definition = $Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name }, $true)
+            if ($null -eq $Definition) { throw "Missing $Name" }
+            . ([scriptblock]::Create($Definition.Extent.Text))
+        }
+        $Hash = 'A' * 64
+        $Code = '{01234567-89AB-CDEF-0123-456789ABCDEF}'
+        $Path = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$Code"
+        $Detection = [pscustomobject]@{
+            method='registry'; registryPath=$Path; valueName='DisplayVersion'; expectedVersion='1.0'; check32BitOn64System=$true
+            evidence=[pscustomobject]@{ installerSha256=$Hash; value=$Path }
+            versionEvidence=[pscustomobject]@{ installerSha256=$Hash; value='1.0' }
+            diagnosticObservation=[pscustomobject]@{
+                registryView='32-bit'; valueName='DisplayVersion'; observedValue='1.0'; sid='S-1-5-18'
+                installerSha256=$Hash; fullPhase4Pass=$false
+            }
+        }
+        Assert-True (Test-ArtifactBoundDiagnosticDetection $Detection $Hash $Code '1.0') 'same-artifact SYSTEM diagnostic detection is retained'
+        Assert-True (-not (Test-ArtifactBoundDiagnosticDetection $Detection ('B' * 64) $Code '1.0')) 'changed artifact does not retain prior diagnostic detection'
+        Assert-True (-not (Test-ArtifactBoundDiagnosticDetection $Detection $Hash $Code '2.0')) 'changed MSI version does not retain prior diagnostic detection'
+        $Detection.check32BitOn64System = $false
+        Assert-True (-not (Test-ArtifactBoundDiagnosticDetection $Detection $Hash $Code '1.0')) 'conflicting view does not retain prior diagnostic detection'
+        $Detection.check32BitOn64System = $true
+        $Detection.diagnosticObservation.sid = 'S-1-5-21'
+        Assert-True (-not (Test-ArtifactBoundDiagnosticDetection $Detection $Hash $Code '1.0')) 'non-SYSTEM observation does not retain diagnostic detection'
         $Definition = $Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'Write-Phase2Summary' }, $true)
         . ([scriptblock]::Create($Definition.Extent.Text))
         $Rows = @(1..19 | ForEach-Object {
             [pscustomobject]@{ App="Test.App$_"; Version='1.0'; Architecture='x64'; Status='Blocked'; Issues=@('Review the exact source and approved installer before retrying.') }
         })
+        Assert-True ($Rows.Count -eq 19) 'summary fixture includes all test apps'
         foreach ($Width in @(80,120)) {
             $Lines = @(Write-Phase2Summary -Rows $Rows -Width $Width 6>&1 | ForEach-Object { "$_" })
             Assert-True (@($Lines | Where-Object Length -gt $Width).Count -eq 0) "Phase 2 table fits $Width columns"
@@ -525,10 +551,10 @@ $queue | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding UTF
     $Stale = @($AfterBulk.apps | Where-Object wingetId -eq 'Test.Bulk19')[0]
     $Stale.discovery.manifestMetadata.parserVersion = 1
     $Stale.discovery.manifestMetadata.installerCandidates[0] | Add-Member -Force NoteProperty installerType 'exe'
-    $Stale.discovery.manifestMetadata.installerCandidates[0] | Add-Member -Force NoteProperty productCode '{00000000-0000-4000-8000-000000000008}'
+    $Stale.discovery.manifestMetadata.installerCandidates[0] | Add-Member -Force NoteProperty productCode '{F0D2C441-5D79-468A-AAA3-C9A3B629560D}'
     $Stale.discovery.selectedInstaller | Add-Member -Force NoteProperty installerType 'wix'
     $Stale | Add-Member -Force NoteProperty userApprovedTemplate ([pscustomobject]@{
-        approvalStatus='user-approved'; uninstallCommand='msiexec.exe /x {00000000-0000-4000-8000-000000000006} /qn'
+        approvalStatus='user-approved'; uninstallCommand='msiexec.exe /x {2B368BAD-1383-4272-B8C9-D1A1AAA86A20} /qn'
     })
     $Stale.discovery | Add-Member -Force NoteProperty silentSwitch '/quiet'
     $Stale.discovery | Add-Member -Force NoteProperty silentSwitchEvidence ([pscustomobject]@{ value='/quiet'; source='manifest'; staticVerified=$true; evidenceStatus='candidate' })
@@ -541,11 +567,43 @@ $queue | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding UTF
         $global:MockLastWingetArgs[$TypeIndex + 1] -eq 'exe') 'legacy parsed selection is refreshed before passing its installer type to WinGet'
     Assert-True ($Refreshed.installCommand.commandLine -ceq '"Mock Installer-1.0.exe" /quiet') 'manifest-derived commands quote installer filenames containing spaces'
     Assert-True (((Get-Content -Raw -LiteralPath $BulkPath) -replace '\s+', ' ') -match 'User-supplied uninstall command ProductCode .* differs from selected manifest ProductCode' -and
-        $Refreshed.userApprovedTemplate.uninstallCommand -eq 'msiexec.exe /x {00000000-0000-4000-8000-000000000006} /qn') 'different user and manifest product codes are surfaced without substitution'
+        $Refreshed.userApprovedTemplate.uninstallCommand -match '2B368BAD') 'different user and manifest product codes are surfaced without substitution'
     $global:MockSpacedIds = @()
     $BadFilter = $false
     try { & $ScriptPath -WingetId @('Test.Bulk19','Test.Unknown') *> $BulkPath } catch { $BadFilter = $true }
     Assert-True ($BadFilter -and (Get-Content -Raw -LiteralPath $BulkPath) -match 'BLOCKED Test.Unknown: Requested WinGet ID is not in the queue') 'unknown IDs are reported even when another requested app succeeds'
+
+    $Ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$null)
+    $MsiFunction = $Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'Get-MsiProperties' }, $true)
+    $Source = Get-Content -LiteralPath $ScriptPath -Raw
+    $Source = $Source.Replace($MsiFunction.Extent.Text, "function Get-MsiProperties { param([string]`$MsiPath) [pscustomobject]@{ ProductCode='{01234567-89AB-CDEF-0123-456789ABCDEF}'; ProductVersion='1.0' } }")
+    [System.IO.File]::WriteAllText($ScriptPath, $Source, [System.Text.UTF8Encoding]::new($false))
+    $FixtureApp = $Refreshed | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+    $MsiPath = Join-Path (Split-Path -Parent $FixtureApp.downloadedArtifact.filePath) 'DiagnosticFixture.msi'
+    Copy-Item -LiteralPath $FixtureApp.downloadedArtifact.filePath -Destination $MsiPath
+    $FixtureApp.downloadedArtifact.filePath = $MsiPath
+    $FixtureApp.downloadedArtifact.fileName = 'DiagnosticFixture.msi'
+    $FixtureApp.discovery.selectedInstaller.installerType = 'msi'
+    $Hash = $FixtureApp.downloadedArtifact.sha256
+    $Code = '{01234567-89AB-CDEF-0123-456789ABCDEF}'
+    $Path = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$Code"
+    $FixtureApp | Add-Member -Force NoteProperty detection ([pscustomobject]@{
+        method='registry'; registryPath=$Path; valueName='DisplayVersion'; expectedVersion='1.0'; check32BitOn64System=$true
+        evidence=[pscustomobject]@{ installerSha256=$Hash; value=$Path }
+        versionEvidence=[pscustomobject]@{ installerSha256=$Hash; value='1.0' }
+        diagnosticObservation=[pscustomobject]@{
+            registryView='32-bit'; valueName='DisplayVersion'; observedValue='1.0'; sid='S-1-5-18'
+            installerSha256=$Hash; fullPhase4Pass=$false
+        }
+    })
+    Write-TestQueue ([pscustomobject]@{ apps=@($FixtureApp); updatedAt='before' }) $QueuePath
+    try { & $ScriptPath -WingetId 'Test.Bulk19' *> $BulkPath } catch {
+        throw "Diagnostic reuse fixture failed: $(Get-Content -LiteralPath $BulkPath -Raw)"
+    }
+    $AfterDiagnosticReuse = (Read-TestQueue $QueuePath).apps[0]
+    Assert-True ($AfterDiagnosticReuse.detection.registryPath -ceq $Path -and
+        $AfterDiagnosticReuse.detection.check32BitOn64System -eq $true -and
+        $AfterDiagnosticReuse.detection.diagnosticObservation.fullPhase4Pass -eq $false) 'Phase 2 reuse preserves the artifact-bound 32-bit diagnostic instead of replacing it with the x64 manifest view'
     Write-Output 'PASS: initial download, cache reuse, upgrade/archive, Force retention, failure/approval gates, and 19-app failure isolation.'
 } finally {
     Remove-Item Function:\winget.exe -ErrorAction SilentlyContinue

@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 function Assert-True {
@@ -14,7 +14,7 @@ $Tokens = $null
 $Errors = $null
 $Ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$Tokens, [ref]$Errors)
 if ($Errors.Count -gt 0) { throw 'Phase 4 script has syntax errors.' }
-foreach ($Name in @('Test-VersionEquivalent', 'Test-DetectedVersionMatchesApproved', 'Test-OnboardingEvidence', 'Get-ValidationOutcome', 'Write-ValidationProgress', 'Receive-VmValidationJob', 'Resolve-ValidationCheckpoint', 'Restore-CleanVmBaseline', 'Assert-SystemStageResult')) {
+foreach ($Name in @('Test-VersionEquivalent', 'Test-DetectedVersionMatchesApproved', 'Test-OnboardingEvidence', 'Get-ValidationOutcome', 'Write-ValidationProgress', 'Receive-VmValidationJob', 'Resolve-ValidationCheckpoint', 'Restore-CleanVmBaseline', 'Assert-SystemStageResult', 'Assert-VmReadyForRestore')) {
     $Function = $Ast.Find({
         param($Node)
         $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name
@@ -68,11 +68,11 @@ Assert-True ($Outcome.InstallOk -and $Outcome.UninstallOk -and $Outcome.CleanRem
 $Uninstall.RegPresentAfterUnin = $true
 $Outcome = Get-ValidationOutcome -InstallResult $Install -UninstallResult $Uninstall -VersionMatches $true
 Assert-True ($Outcome.InstallOk -and -not $Outcome.UninstallOk -and -not $Outcome.Passed) 'remaining detection prevents uninstall verification'
-Assert-True (Test-DetectedVersionMatchesApproved -Actual 'ExampleClient 6.5.6' -Approved '6.5.6' -ExpectedDetection 'ExampleClient 6.5.6' -ValueName 'DisplayName' -Mapping $null) 'an exact versioned display name can verify runtime detection'
-Assert-True (-not (Test-DetectedVersionMatchesApproved -Actual 'ExampleClient 6.5.60' -Approved '6.5.6' -ExpectedDetection 'ExampleClient 6.5.60' -ValueName 'DisplayName' -Mapping $null)) 'a longer version does not match the approved version'
-Assert-True (-not (Test-DetectedVersionMatchesApproved -Actual 'Other 6.5.6' -Approved '6.5.6' -ExpectedDetection 'ExampleClient 6.5.6' -ValueName 'DisplayName' -Mapping $null)) 'the runtime display name must match the sourced candidate exactly'
-Assert-True (Test-DetectedVersionMatchesApproved -Actual '8.12' -Approved '8.12.0' -ExpectedDetection '8.12' -ValueName 'DisplayVersion' -Mapping $null) 'ExampleVault registry version and approved package version are numerically equivalent'
-Assert-True (-not (Test-DetectedVersionMatchesApproved -Actual '8.13' -Approved '8.12.0' -ExpectedDetection '8.12' -ValueName 'DisplayVersion' -Mapping $null)) 'a different ExampleVault registry version does not pass'
+Assert-True (Test-DetectedVersionMatchesApproved -Actual 'WinSCP 6.5.6' -Approved '6.5.6' -ExpectedDetection 'WinSCP 6.5.6' -ValueName 'DisplayName' -Mapping $null) 'an exact versioned display name can verify runtime detection'
+Assert-True (-not (Test-DetectedVersionMatchesApproved -Actual 'WinSCP 6.5.60' -Approved '6.5.6' -ExpectedDetection 'WinSCP 6.5.60' -ValueName 'DisplayName' -Mapping $null)) 'a longer version does not match the approved version'
+Assert-True (-not (Test-DetectedVersionMatchesApproved -Actual 'Other 6.5.6' -Approved '6.5.6' -ExpectedDetection 'WinSCP 6.5.6' -ValueName 'DisplayName' -Mapping $null)) 'the runtime display name must match the sourced candidate exactly'
+Assert-True (Test-DetectedVersionMatchesApproved -Actual '2.62' -Approved '2.62.0' -ExpectedDetection '2.62' -ValueName 'DisplayVersion' -Mapping $null) 'KeePass registry version and approved package version are numerically equivalent'
+Assert-True (-not (Test-DetectedVersionMatchesApproved -Actual '2.63' -Approved '2.62.0' -ExpectedDetection '2.62' -ValueName 'DisplayVersion' -Mapping $null)) 'a different KeePass registry version does not pass'
 
 $SuccessJob = Start-Job -ScriptBlock { [pscustomobject]@{ ExitCode = 0 } }
 $JobResult = Receive-VmValidationJob -Job $SuccessJob -TimeoutSeconds 30 -Stage 'Install'
@@ -118,6 +118,56 @@ foreach ($Id in @($null, 'missing')) {
     catch { $Message = $_.Exception.Message }
     Assert-True ($Message -match '-CheckpointId older ' -and $Message -match '-CheckpointId newest ') "ambiguous or unknown checkpoint lists every ID: $Message"
 }
+function Open-VmDirectSession { param($TargetVm, $VmCred, $TimeoutSeconds) if ($global:InspectFails) { throw 'guest inspection failed' }; return 'fixture-session' }
+function Invoke-Command { param($Session, $ScriptBlock) if ($global:ExecuteInspect) { & $ScriptBlock } else { return $global:FixtureActivity } }
+function Remove-PSSession { param($Session) }
+$Credential = [PSCredential]::new('fixture', (ConvertTo-SecureString 'fixture' -AsPlainText -Force))
+$global:InspectFails = $false
+$global:ExecuteInspect = $false
+$global:VmState = 'Running'
+foreach ($Case in @(
+    @{ Tasks=@(); Processes=@(); MsiActive=$false; Rejected=$false },
+    @{ Tasks=@('IntunePipelineValidation-uncertain'); Processes=@(); MsiActive=$false; Rejected=$true },
+    @{ Tasks=@(); Processes=@([pscustomobject]@{Name='setup.exe';ProcessId=123;ExecutablePath='C:\fixture\setup.exe'}); MsiActive=$false; Rejected=$true },
+    @{ Tasks=@(); Processes=@(); MsiActive=$true; Rejected=$true }
+)) {
+    $global:FixtureActivity = [pscustomobject]$Case
+    $Rejected = $false
+    try { Assert-VmReadyForRestore -TargetVm 'Fixture' -VmCred $Credential } catch { $Rejected = $true }
+    Assert-True ($Rejected -eq $Case.Rejected) 'restore guard rejects tasks, installer processes and active MSI execution'
+}
+function Get-ScheduledTask { return $global:FixtureTasks }
+function Get-CimInstance {
+    param($ClassName, $Filter)
+    if ($ClassName -eq 'Win32_Service') { return [pscustomobject]@{ State='Running'; ProcessId=100 } }
+    return $global:FixtureProcesses
+}
+$global:ExecuteInspect = $true
+$global:FixtureTasks = @()
+$global:FixtureProcesses = @([pscustomobject]@{ Name='msiexec.exe'; ProcessId=100; ExecutablePath='C:\Windows\System32\msiexec.exe' })
+Assert-VmReadyForRestore -TargetVm 'Fixture' -VmCred $Credential
+$global:FixtureProcesses += [pscustomobject]@{ Name='setup.exe'; ProcessId=101; ExecutablePath='C:\Fixture\setup.exe' }
+$Rejected = $false
+try { Assert-VmReadyForRestore -TargetVm 'Fixture' -VmCred $Credential } catch { $Rejected = $_.Exception.Message -match 'setup.exe PID=101' }
+Assert-True $Rejected 'restore guard excludes only the MSI service and identifies active setup processes'
+$global:FixtureProcesses = @()
+$global:FixtureTasks = @([pscustomobject]@{ TaskName='IntunePipelineValidation-uncertain' })
+$Rejected = $false
+try { Assert-VmReadyForRestore -TargetVm 'Fixture' -VmCred $Credential } catch { $Rejected = $_.Exception.Message -match 'IntunePipelineValidation-uncertain' }
+Assert-True $Rejected 'retained validation tasks block later automatic restores'
+$global:ExecuteInspect = $false
+Remove-Item Function:\Get-ScheduledTask, Function:\Get-CimInstance
+$global:InspectFails = $true
+$Rejected = $false
+try { Assert-VmReadyForRestore -TargetVm 'Fixture' -VmCred $Credential } catch { $Rejected = $true }
+Assert-True $Rejected 'failed guest inspection blocks restore'
+$global:VmState = 'Paused'
+$Rejected = $false
+try { Assert-VmReadyForRestore -TargetVm 'Fixture' -VmCred $Credential } catch { $Rejected = $true }
+Assert-True $Rejected 'uninspectable paused VM blocks restore'
+$global:VmState = 'Off'
+Assert-VmReadyForRestore -TargetVm 'Fixture' -VmCred $Credential
+Remove-Item Function:\Open-VmDirectSession, Function:\Invoke-Command, Function:\Remove-PSSession
 Remove-Item Function:\Get-VMCheckpoint, Function:\Get-VM, Function:\Stop-VM, Function:\Restore-VMCheckpoint, Function:\Start-VM, Function:\Get-VMIntegrationService, Function:\Start-Sleep
 
 $TestRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('VmEvidenceTests-' + [guid]::NewGuid().ToString('N'))

@@ -36,6 +36,113 @@ function Invoke-PipelinePhase {
     }
 }
 
+function Invoke-IsolatedPipeline {
+    $QueuePath = Join-Path $PipelineRoot 'config\apps-queue.json'
+    $Queue = Get-Content -LiteralPath $QueuePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $AllApps = @($Queue.apps)
+    if ($AllApps.Count -eq 0) { throw 'Catalogue has no apps.' }
+    $Seen = @{}
+    foreach ($App in $AllApps) {
+        $IdProperty = $App.PSObject.Properties['wingetId']
+        $Id = if ($null -eq $IdProperty) { '' } else { [string]$IdProperty.Value }
+        if ([string]::IsNullOrWhiteSpace($Id) -or $Id -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or $Seen.ContainsKey($Id)) {
+            throw "Catalogue contains a missing, invalid, or duplicate wingetId: $Id"
+        }
+        $Seen[$Id] = $true
+    }
+    $Targets = @($AllApps | Where-Object {
+        $FolderProperty = $_.PSObject.Properties['folderName']
+        $Folder = if ($null -eq $FolderProperty) { '' } else { [string]$FolderProperty.Value }
+        ((-not $WingetId) -or $_.wingetId -in $WingetId) -and
+        ((-not $AppFolderName) -or $Folder -in $AppFolderName)
+    })
+    $Summary = [Collections.Generic.List[object]]::new()
+    foreach ($Id in @($WingetId)) {
+        if ($Id -and -not $Seen.ContainsKey($Id)) {
+            $Summary.Add([pscustomobject]@{ App=$Id; Phase1='Not found'; Phase2='Not run'; Phase3='Not run'; Phase4='Not run'; Phase5='Not run'; Error='Requested wingetId is not in the queue.' })
+        }
+    }
+    foreach ($Folder in @($AppFolderName)) {
+        if ($Folder -and -not @($AllApps | Where-Object {
+            $Property = $_.PSObject.Properties['folderName']
+            $null -ne $Property -and [string]$Property.Value -eq $Folder
+        }).Count) {
+            $Summary.Add([pscustomobject]@{ App=$Folder; Phase1='Not found'; Phase2='Not run'; Phase3='Not run'; Phase4='Not run'; Phase5='Not run'; Error='Requested folderName is not in the queue.' })
+        }
+    }
+    if ($Targets.Count -eq 0 -and $Summary.Count -eq 0) { throw 'No matching applications found for the combined filters.' }
+    foreach ($App in $Targets) {
+        $Summary.Add([pscustomobject]@{ App=[string]$App.wingetId; Phase1='Not run'; Phase2='Not run'; Phase3='Not run'; Phase4='Not run'; Phase5='Not run'; Error='' })
+    }
+
+    $Unsafe = $false
+    foreach ($Row in $Summary) {
+        if ($Row.Phase1 -eq 'Not found') { continue }
+        if ($Unsafe) { $Row.Error = 'Not run: a previous VM result requires inspection.'; continue }
+        Write-Output "`n=== Processing $($Row.App) through Phases 1 to 5 ==="
+        foreach ($Number in 1..5) {
+            $PhaseName = "Phase$Number"
+            $PhaseArguments = @{ WingetId = @($Row.App) }
+            switch ($Number) {
+                1 { $Path=$Phase1; $PhaseArguments['Force']=$Force }
+                2 { $Path=$Phase2; $PhaseArguments['Force']=$Force }
+                3 { $Path=$Phase3; $PhaseArguments['Force']=$Force; $PhaseArguments['ContinueOnError']=$true }
+                4 {
+                    $Path=$Phase4
+                    $PhaseArguments['VmName']=$VmName
+                    $PhaseArguments['CheckpointName']=$CheckpointName
+                    if ($CheckpointId) { $PhaseArguments['CheckpointId']=$CheckpointId }
+                    if ($AllowVmPowerOff) { $PhaseArguments['AllowVmPowerOff']=$true }
+                    if ($SkipVerified) { $PhaseArguments['SkipVerified']=$true }
+                    if ($Force) { $PhaseArguments['Force']=$true }
+                }
+                5 { $Path=$Phase5; $PhaseArguments['Force']=$Force; $PhaseArguments['ContinueOnError']=$true }
+            }
+            try {
+                & $Path @PhaseArguments
+                if ($Number -eq 1) {
+                    $CurrentQueue = Get-Content -LiteralPath $QueuePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $Current = @($CurrentQueue.apps | Where-Object wingetId -eq $Row.App)
+                    if ($Current.Count -ne 1) { throw 'Selected app disappeared or became ambiguous after discovery.' }
+                    $DiscoveryProperty = $Current[0].PSObject.Properties['discovery']
+                    $Discovery = if ($null -eq $DiscoveryProperty) { $null } else { $DiscoveryProperty.Value }
+                    $StatusProperty = if ($null -eq $Discovery) { $null } else { $Discovery.PSObject.Properties['status'] }
+                    $Status = if ($null -eq $StatusProperty) { '' } else { [string]$StatusProperty.Value }
+                    if ($Status -in @('ApprovedManifestUnavailable','DiscoveryFailed')) {
+                        throw "Approved source is unavailable or discovery failed ($Status)."
+                    }
+                }
+                $Row.$PhaseName = 'OK'
+            } catch {
+                $Message = $_.Exception.Message
+                $Row.$PhaseName = 'Failed'
+                $Row.Error = "Phase $Number`: $Message"
+                Write-Warning "$($Row.App): $($Row.Error)"
+                if ($Number -eq 4 -and $Message -notmatch "^(Phase 4 blocked for |VM validation failed for )") {
+                    $Unsafe = $true
+                    Write-Warning 'VM state may be unsafe or unknown. No further applications will be started; inspect guest processes and tasks before retrying.'
+                }
+                break
+            }
+        }
+    }
+    Write-Output "`n=== Full pipeline per-app summary ==="
+    $Summary | Format-Table App,Phase1,Phase2,Phase3,Phase4,Phase5 -AutoSize
+    foreach ($Row in $Summary) {
+        if ($Row.Error) { Write-Output ("{0}: {1}" -f $Row.App, $Row.Error) }
+    }
+    $Failed = @($Summary | Where-Object { $_.Error })
+    if ($Failed.Count) {
+        throw "Full pipeline incomplete: $($Failed.Count) app(s) failed, were not found, or were not started. Review the per-app summary."
+    }
+    Write-Output "`n[COMPLETE] Intune-PSADT4-Pipeline finished Phases 1 through 5 for all selected apps."
+}
+
+if ($ContinueOnError) {
+    Invoke-IsolatedPipeline
+    return
+}
+
 $CommonFilter = @{}
 if ($WingetId -and @($WingetId).Count -gt 0)           { $CommonFilter['WingetId'] = $WingetId }
 if ($AppFolderName -and @($AppFolderName).Count -gt 0) { $CommonFilter['AppFolderName'] = $AppFolderName }

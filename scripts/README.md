@@ -14,7 +14,9 @@ Contains the modular PowerShell scripts that execute the end-to-end packaging pi
 .\scripts\Invoke-FullPipeline.ps1 -AppFolderName 'Git-2.55.0.3'
 ```
 
-It also accepts `-VmName`, `-CheckpointName`, `-SkipVerified`, `-ContinueOnError`, and `-Force`. `-SkipVerified` omits verified apps only when their wrappers remain current. `-ContinueOnError` is forwarded to Phases 3–5, but an incomplete phase still stops the orchestrator. Run phases separately to progress independent apps through later phases. For first-time onboarding, run Phase 1 separately and approve versions before invoking the orchestrator.
+It also accepts `-VmName`, `-CheckpointName`, `-SkipVerified`, `-ContinueOnError`, and `-Force`. `-SkipVerified` omits verified apps only when their wrappers remain current. `-ContinueOnError` processes each selected app independently through its eligible phases and reports an error for an incomplete batch. An unsafe or unknown VM state stops the batch; failed apps never proceed to release. For first-time onboarding, run Phase 1 separately and approve versions before invoking the orchestrator.
+
+To defer problem apps, pass an explicit inclusion list such as `-WingetId @('Git.Git','VideoLAN.VLC')`; no exclusion flag is implied by `-SkipVerified`. Do not run Phase 4 while retained tasks or installer activity are uncertain.
 
 ## Pipeline Execution Order
 
@@ -25,8 +27,9 @@ Run all commands in an elevated PowerShell prompt from `C:\Intune-PSADT4-Pipelin
 | **1** | `Check-WingetApp.ps1` | Phase 1: Onboarding & Check | Queries `winget show --exact --source winget` for the configured architecture, records version status, and captures exact manifest `InstallerSwitches.Silent` and unambiguous `AppsAndFeaturesEntries` detection candidates with source fields. It does not approve or change the app version. |
 | **2** | `Get-WingetAppInstaller.ps1` | Phase 2: Download, Hash & Metadata | Requests the exact approved version and architecture, including when a newer version is available, and reuses a matching hash-verified cache unless `-Force` is passed. It safely reads MSI `ProductCode`/`ProductVersion` metadata and creates standard MSI command and detection candidates. It never executes EXE installers to discover switches or uninstall behavior. Missing static inputs are reported as Phase 3 blockers. |
 | **3** | `New-PsadtPackage.ps1` | Phase 3: PSADT v4 Wrapping | Verifies the installer hash and source evidence for install, uninstall, and detection before generating a wrapper; technology-name defaults are not accepted. A changed versioned folder archives the superseded wrapper and freshness manifest, verifies the archive copy, and invalidates prior VM/build approval. Current wrappers are skipped without archiving. |
-| **4** | `Invoke-LocalVMValidation.ps1` | Phase 4: Local VM Validation | Requires onboarding evidence, reverts the configured checkpoint, then runs the prepared install, registry detection, uninstall and cleanup checks as LocalSystem using temporary scheduled tasks. It records the actual operation and wrapper-process identities, not just the intended deployment scope. User-context validation is not supported. Positive `validationTimeoutSeconds` applies to each wrapper (default: 300 seconds). |
+| **4** | `Invoke-LocalVMValidation.ps1` | Phase 4: Local VM Validation | Requires onboarding evidence, restores the configured checkpoint, then runs the prepared install, registry detection, uninstall and cleanup checks as LocalSystem using temporary scheduled tasks. It records actual operation and wrapper-process identities. User-context validation is not supported. Positive `validationTimeoutSeconds` applies to each wrapper (default: 300 seconds); optional `uninstallSettleTimeoutSeconds` is 1–900 (default: 30). |
 | **4a** | `Update-QueueVmVerification.ps1` | Legacy helper | Standalone queue-update utility; it is not called by the current validation script. |
+| **4b** | `Get-VmInteractiveSession.ps1` | User-session inventory | Lists observed signed-in VM sessions and reference-process token elevation. Selection is display-only, not user-context validation or release evidence. |
 | **5** | `New-IntuneWinPackage.ps1` | Phase 5: Intune Packaging | Requires current artifact-bound SYSTEM validation and a current wrapper, then builds `build\<Folder>\<Folder>.intunewin` via `tools\IntuneWinAppUtil.exe`. User-context validation is not yet supported. Existing output is reused only when both the output hash and wrapper-content association match. |
 
 Phase 1's `InstallerTechnology` describes installer metadata only; it is not command evidence. A WinGet silent candidate is trusted only when the exact manifest `InstallerSwitches.Silent` field and its provenance are recorded. MSI commands require a ProductCode extracted from the downloaded MSI and static Windows Installer evidence. EXE command switches must be backed by WinGet manifest fields, vendor documentation, or safely extracted metadata bound to the current installer hash.
@@ -95,4 +98,5 @@ Run the onboarding and wrapper/download contract tests without changing the live
 .\tests\Test-LocalVmEvidence.ps1
 .\tests\Test-BulkValidationAndRelease.ps1
 .\tests\Test-InvokeFullPipeline.ps1
+.\tests\Test-VmInteractiveSessionInventory.ps1
 ```

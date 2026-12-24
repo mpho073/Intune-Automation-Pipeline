@@ -42,6 +42,36 @@ function Get-PropertyValue {
     if ($null -eq $Property -or $null -eq $Property.Value) { return $Default }
     return $Property.Value
 }
+function Test-ArtifactBoundDiagnosticDetection {
+    param($Detection, [string]$InstallerHash, [string]$ProductCode, [string]$ProductVersion)
+    $Observation = Get-PropertyValue $Detection 'diagnosticObservation'
+    $Evidence = Get-PropertyValue $Detection 'evidence'
+    $VersionEvidence = Get-PropertyValue $Detection 'versionEvidence'
+    $Path = [string](Get-PropertyValue $Detection 'registryPath' '')
+    $View = [string](Get-PropertyValue $Observation 'registryView' '')
+    $Root = switch ($View) {
+        '32-bit' { 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'; break }
+        '64-bit' { 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'; break }
+        default { return $false }
+    }
+    return $InstallerHash -match '^[A-Fa-f0-9]{64}$' -and
+        $ProductCode -match '^\{[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}$' -and
+        [string](Get-PropertyValue $Detection 'method' '') -eq 'registry' -and
+        $Path -ieq "$Root\$ProductCode" -and
+        (Get-PropertyValue $Detection 'check32BitOn64System') -is [bool] -and
+        (Get-PropertyValue $Detection 'check32BitOn64System') -eq ($View -eq '32-bit') -and
+        [string](Get-PropertyValue $Detection 'valueName' '') -ceq 'DisplayVersion' -and
+        [string](Get-PropertyValue $Detection 'expectedVersion' '') -ceq $ProductVersion -and
+        [string](Get-PropertyValue $Observation 'valueName' '') -ceq 'DisplayVersion' -and
+        [string](Get-PropertyValue $Observation 'observedValue' '') -ceq $ProductVersion -and
+        [string](Get-PropertyValue $Observation 'sid' '') -ceq 'S-1-5-18' -and
+        [string](Get-PropertyValue $Observation 'installerSha256' '') -ieq $InstallerHash -and
+        (Get-PropertyValue $Observation 'fullPhase4Pass') -ceq $false -and
+        [string](Get-PropertyValue $Evidence 'installerSha256' '') -ieq $InstallerHash -and
+        [string](Get-PropertyValue $Evidence 'value' '') -ieq $Path -and
+        [string](Get-PropertyValue $VersionEvidence 'installerSha256' '') -ieq $InstallerHash -and
+        [string](Get-PropertyValue $VersionEvidence 'value' '') -ceq $ProductVersion
+}
 function Write-Phase2Summary {
     param([object[]]$Rows, [int]$Width = 100)
     $Width = [Math]::Max(80, [Math]::Min(120, $Width))
@@ -736,7 +766,11 @@ foreach ($AppLabel in $TargetIds) {
                     confidenceRationale = 'The detected registry version is the exact ProductVersion in this MSI; the mapping to the approved package version is explicit but runtime registration remains untested.'
                 })
             }
-            if (-not $KeepManualDetection) { $App | Add-Member -NotePropertyName 'detection' -NotePropertyValue $Detection -Force }
+            $KeepDiagnosticDetection = -not $ArtifactChanged -and -not $ScopeReviewNeeded -and
+                (Test-ArtifactBoundDiagnosticDetection -Detection (Get-PropertyValue $App 'detection') -InstallerHash $Hash -ProductCode $ProductCode -ProductVersion $ProductVersion)
+            if (-not $KeepManualDetection -and -not $KeepDiagnosticDetection) {
+                $App | Add-Member -NotePropertyName 'detection' -NotePropertyValue $Detection -Force
+            }
         } elseif (-not $KeepManualDetection -and $null -ne $App.PSObject.Properties['detection']) {
             $App.PSObject.Properties.Remove('detection')
         }

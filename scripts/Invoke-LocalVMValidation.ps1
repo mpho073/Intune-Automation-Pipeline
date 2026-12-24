@@ -269,13 +269,31 @@ function Assert-VmPackageContentHash {
     return [string]$Hash[0]
 }
 
+function Get-UninstallSettleTimeoutSeconds {
+    param([Parameter(Mandatory)]$App)
+    $Property = $App.PSObject.Properties['uninstallSettleTimeoutSeconds']
+    if ($null -eq $Property) { return 30 }
+    $Seconds = 0
+    if ($null -eq $Property.Value -or -not [int]::TryParse([string]$Property.Value, [ref]$Seconds) -or
+        $Seconds -lt 1 -or $Seconds -gt 900) {
+        throw 'uninstallSettleTimeoutSeconds must be a whole number between 1 and 900.'
+    }
+    return $Seconds
+}
+
 function Invoke-SystemVmStage {
     param(
         [Parameter(Mandatory)]$Session,
         [Parameter(Mandatory)][string]$WorkerScript,
         [Parameter(Mandatory)]$InputData,
-        [Parameter(Mandatory)][int]$TimeoutSeconds
+        [Parameter(Mandatory)][int]$TimeoutSeconds,
+        [ValidateRange(1, 900)][int]$UninstallSettleTimeoutSeconds = 30
     )
+    $ExtraSeconds = 45
+    if ($InputData.mode -eq 'Uninstall') {
+        $InputData['uninstallSettleTimeoutSeconds'] = $UninstallSettleTimeoutSeconds
+        $ExtraSeconds = [Math]::Max(45, $UninstallSettleTimeoutSeconds + 15)
+    }
     $Job = Invoke-Command -Session $Session -AsJob -ErrorAction Stop -ScriptBlock {
         param($Source, $DataJson, $Limit)
         $ErrorActionPreference = 'Stop'
@@ -290,7 +308,7 @@ function Invoke-SystemVmStage {
         $Dir = Join-Path $Root $Id
         $TaskName = "IntunePipelineValidation-$Id"
         $Registered = $false
-        $Started = $false
+        $CleanupSafe = $false
         try {
             New-Item -ItemType Directory -Path $Dir -ErrorAction Stop | Out-Null
             $Acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -309,15 +327,19 @@ function Invoke-SystemVmStage {
             $PowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             $Action = New-ScheduledTaskAction -Execute $PowerShell -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`" -InputPath `"$InputPath`""
             $Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
-            $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::FromSeconds($Limit)) `
+            $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
                 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
             Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -ErrorAction Stop | Out-Null
             $Registered = $true
             Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-            $Started = $true
             $Deadline = (Get-Date).AddSeconds($Limit)
             $ResultPath = Join-Path $Dir 'result.json'
+            $NoticePath = Join-Path $Dir 'uncertain.json'
             while ((Get-Date) -lt $Deadline) {
+                if (Test-Path -LiteralPath $NoticePath) {
+                    $Notice = Get-Content -LiteralPath $NoticePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    throw "SYSTEM validation requires inspection: $($Notice.error); processId=$($Notice.processId); task=$TaskName; staging=$Dir. The task and process were not stopped."
+                }
                 if ((Test-Path -LiteralPath $ResultPath) -and
                     (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -ne 'Running') { break }
                 Start-Sleep -Seconds 1
@@ -338,18 +360,25 @@ function Invoke-SystemVmStage {
             if (-not $Envelope.success) { throw "SYSTEM validation failed: $($Envelope.error)" }
             $TaskResult = (Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop).LastTaskResult
             if ($TaskResult -ne 0) { throw "SYSTEM scheduled task returned $TaskResult despite reporting success." }
+            foreach ($Identity in @($Envelope.result.CommandIdentity, $Envelope.result.CheckIdentity)) {
+                if ($null -eq $Identity -or [string]$Identity.sid -ne 'S-1-5-18' -or
+                    [string]::IsNullOrWhiteSpace([string]$Identity.name)) {
+                    throw 'SYSTEM validation did not record both identities as LocalSystem.'
+                }
+            }
+            if ([string]$Envelope.result.ProcessSid -ne 'S-1-5-18') {
+                throw 'SYSTEM validation did not verify the launched process as LocalSystem.'
+            }
+            $CleanupSafe = $true
             return $Envelope.result
         } finally {
-            if ($Registered) {
-                if ($Started -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -eq 'Running') {
-                    Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-                }
+            if ($Registered -and $CleanupSafe) {
                 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
             }
-            if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction Stop }
+            if ($CleanupSafe -and (Test-Path -LiteralPath $Dir)) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction Stop }
         }
-    } -ArgumentList $WorkerScript, ($InputData | ConvertTo-Json -Depth 10 -Compress), ($TimeoutSeconds + 45)
-    $Result = Receive-VmValidationJob -Job $Job -TimeoutSeconds ($TimeoutSeconds + 90) -Stage "$($InputData.mode) SYSTEM"
+    } -ArgumentList $WorkerScript, ($InputData | ConvertTo-Json -Depth 10 -Compress), ($TimeoutSeconds + $ExtraSeconds)
+    $Result = Receive-VmValidationJob -Job $Job -TimeoutSeconds ($TimeoutSeconds + $ExtraSeconds + 45) -Stage "$($InputData.mode) SYSTEM"
     Assert-SystemStageResult -Result $Result -Stage $InputData.mode
     return $Result
 }
@@ -412,6 +441,41 @@ function Open-VmDirectSession {
     throw "Timed out establishing PowerShell Direct session to '$TargetVm': $($LastErr.Exception.Message)"
 }
 
+function Assert-VmReadyForRestore {
+    param([Parameter(Mandatory)][string]$TargetVm, [Parameter(Mandatory)][pscredential]$VmCred)
+    $State = [string](Get-VM -Name $TargetVm -ErrorAction Stop).State
+    if ($State -eq 'Off') { return }
+    if ($State -ne 'Running') { throw "Cannot inspect VM '$TargetVm' in state '$State'; restore is blocked." }
+    $Guest = Open-VmDirectSession -TargetVm $TargetVm -VmCred $VmCred -TimeoutSeconds 30
+    try {
+        $Activity = Invoke-Command -Session $Guest -ErrorAction Stop -ScriptBlock {
+            $Tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -like 'IntunePipelineValidation-*' })
+            $Service = Get-CimInstance -ClassName Win32_Service -Filter "Name='msiserver'" -ErrorAction Stop
+            if ($null -eq $Service) { throw 'Cannot determine Windows Installer service identity.' }
+            $ServiceId = if ($Service.State -eq 'Running') { [int]$Service.ProcessId } else { 0 }
+            $Processes = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop | Where-Object {
+                $_.Name -match '^(?i:msiexec|unins.*|setup|installer|Invoke-AppDeployToolkit)\.exe$' -and
+                -not ($_.Name -ieq 'msiexec.exe' -and $ServiceId -gt 0 -and $_.ProcessId -eq $ServiceId)
+            } | Select-Object Name,ProcessId,ExecutablePath)
+            $MsiActive = $false
+            try {
+                $Mutex = [Threading.Mutex]::OpenExisting('Global\_MSIExecute')
+                try {
+                    $Acquired = $false
+                    try { $Acquired = $Mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $Acquired = $true }
+                    $MsiActive = -not $Acquired
+                    if ($Acquired) { $Mutex.ReleaseMutex() }
+                } finally { $Mutex.Dispose() }
+            } catch [Threading.WaitHandleCannotBeOpenedException] { }
+            [PSCustomObject]@{ Tasks=@($Tasks | ForEach-Object { $_.TaskName }); Processes=$Processes; MsiActive=$MsiActive }
+        }
+        if (@($Activity.Tasks).Count -or @($Activity.Processes).Count -or $Activity.MsiActive) {
+            $Details = @($Activity.Processes | ForEach-Object { "$($_.Name) PID=$($_.ProcessId) path=$($_.ExecutablePath)" }) -join '; '
+            throw "VM '$TargetVm' has validation tasks [$(@($Activity.Tasks) -join ', ')] or active installers [$Details]; MSI execution active=$($Activity.MsiActive). Inspect and resolve activity before restoring."
+        }
+    } finally { Remove-PSSession -Session $Guest -ErrorAction Stop }
+}
+
 $QueueBackup = Join-Path -Path $LogsDir -ChildPath "apps-queue-pre-p4-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff').json.bak"
 Copy-Item -LiteralPath $QueuePath -Destination $QueueBackup -Force
 
@@ -459,6 +523,7 @@ foreach ($App in $Targets) {
     }
     $TimeoutSec  = [int](Get-SafeProp -Target $App -Name 'validationTimeoutSeconds' -DefaultValue 300)
     if ($TimeoutSec -le 0) { throw "validationTimeoutSeconds must be positive for '$Folder'." }
+    $UninstallSettleSec = Get-UninstallSettleTimeoutSeconds -App $App
     if ([string](Get-QueueContractProperty $App 'deploymentContext' 'system') -ne 'system') {
         throw "Phase 4 SYSTEM validation does not validate user deployment context for '$Folder'."
     }
@@ -552,8 +617,11 @@ foreach ($App in $Targets) {
     while (-not $AppCompleted -and $Attempt -lt $MaxAttempts) {
         $Attempt++
         $Session    = $null
-        $Stage      = 'Restoring checkpoint'
+        $Stage      = 'Checking guest before restore'
         try {
+            Write-ValidationProgress -LogPath $ValidationLog -App $Folder -Stage $Stage -Detail "Attempt $Attempt of $MaxAttempts; VM=$VmName"
+            Assert-VmReadyForRestore -TargetVm $VmName -VmCred $Credential
+            $Stage = 'Restoring checkpoint'
             Write-ValidationProgress -LogPath $ValidationLog -App $Folder -Stage $Stage -Detail "Attempt $Attempt of $MaxAttempts; VM=$VmName; checkpoint=$CheckpointName; checkpointId=$CheckpointId; allowVmPowerOff=$AllowVmPowerOff"
             Restore-CleanVmBaseline -TargetVm $VmName -TargetCheckpoint $CheckpointName -TargetId $CheckpointId -AllowPowerOff:$AllowVmPowerOff
             $Stage = 'Connecting to guest'
@@ -605,9 +673,9 @@ foreach ($App in $Targets) {
 
             $GuestHashAfterInstall = Assert-VmPackageContentHash -Session $Session -GuestDirectory $GuestStageDir -ExpectedHash $ValidatedPackageHash
             $Stage = 'Uninstalling and checking cleanup as SYSTEM'
-            Write-ValidationProgress -LogPath $ValidationLog -App $Folder -Stage $Stage -Detail "Attempt $Attempt of $MaxAttempts; install exit=$($InstEval.ExitCode); detection present=$($InstEval.RegPresent); guest process timeout $TimeoutSec seconds"
-            Write-Output "[$(Get-Date -Format 'HH:mm:ss')] Running silent Uninstall & cleanup check as SYSTEM (timeout $TimeoutSec seconds)..."
-            $UninstEval = Invoke-SystemVmStage -Session $Session -WorkerScript $WorkerSource -TimeoutSeconds $TimeoutSec -InputData @{
+            Write-ValidationProgress -LogPath $ValidationLog -App $Folder -Stage $Stage -Detail "Attempt $Attempt of $MaxAttempts; install exit=$($InstEval.ExitCode); detection present=$($InstEval.RegPresent); guest process timeout $TimeoutSec seconds; uninstall settle timeout $UninstallSettleSec seconds"
+            Write-Output "[$(Get-Date -Format 'HH:mm:ss')] Running silent Uninstall & cleanup check as SYSTEM (process timeout $TimeoutSec seconds; settle timeout $UninstallSettleSec seconds)..."
+            $UninstEval = Invoke-SystemVmStage -Session $Session -WorkerScript $WorkerSource -TimeoutSeconds $TimeoutSec -UninstallSettleTimeoutSeconds $UninstallSettleSec -InputData @{
                 stageDir = $GuestStageDir; entry = $EntryPoint; mode = 'Uninstall'; timeoutSeconds = $TimeoutSec
                 registryPath = $RegPath; installLocation = $InstEval.InstallLocation
             }
@@ -739,7 +807,7 @@ foreach ($App in $Targets) {
         }
         catch {
             Write-ValidationProgress -LogPath $ValidationLog -App $Folder -Stage 'Error' -Detail "Attempt $Attempt of $MaxAttempts; last stage=$Stage; $($_.Exception.Message)"
-            if ($Stage -like '*as SYSTEM') {
+            if ($Stage -like '*as SYSTEM' -or $Stage -eq 'Checking guest before restore') {
                 throw "SYSTEM validation stopped for '$Folder': $($_.Exception.Message). Inspect guest processes and scheduled tasks before retrying."
             }
             if ($Attempt -lt $MaxAttempts -and $_.Exception.Message -match 'session state is Closed|PowerShell Direct|transport') {

@@ -133,7 +133,7 @@ function New-Fixture([string]$Name, [bool]$Verified) {
     return $App
 }
 
-function Get-VM { param($Name) return [PSCustomObject]@{ Name = $Name; State = 'Running' } }
+function Get-VM { param($Name) return [PSCustomObject]@{ Name = $Name; State = 'Off' } }
 function Get-VMCheckpoint { param($VMName, $Name) return [PSCustomObject]@{ Name = $Name; Id = 'fixture-id'; CreationTime = Get-Date } }
 function Stop-VM { param($Name, [switch]$TurnOff, [switch]$Force) }
 function Restore-VMCheckpoint {
@@ -163,7 +163,7 @@ try {
     $Failure = ''
     try { & (Join-Path $Scripts 'Invoke-LocalVMValidation.ps1') -VmName 'Fixture' -CheckpointName 'Fixture' -Credential $Credential -SkipVerified -ContinueOnError 3>&1 | Out-Null }
     catch { $Failure = $_.Exception.Message }
-    Assert-True ($Failure -match 'Phase 4 incomplete: 2 app') 'a stale preflight and a failed attempt are both reported'
+    Assert-True ($Failure -match 'Phase 4 incomplete: 2 app') "a stale preflight and a failed attempt are both reported (actual: $Failure)"
     Assert-True ($global:BulkFixtureRestoreAttempts -eq 1) "the ready app was attempted once and the verified current app was skipped (attempts: $global:BulkFixtureRestoreAttempts)"
     $AfterVm = Get-Content -LiteralPath $QueuePath -Raw | ConvertFrom-Json
     Assert-True (-not $AfterVm.apps[0].vmVerified -and -not $AfterVm.apps[1].vmVerified -and $AfterVm.apps[2].vmVerified) 'stale and failed apps are unverified while the skipped app retains approval'

@@ -32,6 +32,29 @@ Run `.\scripts\Get-PipelineStatus.ps1` at any time for a read-only 5-phase readi
 
 Phase 4 restores the selected checkpoint, discarding changes since it. Confirm the VM and checkpoint before running it. It validates system-scope packages as LocalSystem; user-session validation is not yet supported. Phase 5 requires a current artifact-bound SYSTEM pass and does not upload to Intune.
 
+## Current functionality and limitations
+
+| Area | Status |
+| :--- | :--- |
+| Discovery, exact-version download and wrapper generation | Implemented; static candidates and a generated wrapper are not install verification. |
+| SYSTEM VM validation | Implemented for eligible apps; requires matching installer and wrapper hashes, SYSTEM identities, detection, uninstall and cleanup checks. Runtime results are specific to each artifact and lab. |
+| Bulk continuation | `-ContinueOnError` isolates eligible apps and reports incomplete batches as errors; unsafe or unknown VM state stops further processing. |
+| Dell Display and Peripheral Manager | Deferred and not release-ready. Its diagnostic uninstall outlived the wrapper; registry entries disappeared afterward, but directories remained. A 300-second per-app settle setting is an isolated-tested change, not a Phase 4 pass. |
+| WinMerge | Diagnostic SYSTEM install and uninstall completed, but this is not a Phase 4 pass. Unrelated installer processes can block the conservative settle check; their identity must not be assumed. |
+| Xmind | A user-scope exception, but user-session validation and its release gate are not implemented. Session inventory is informational only and has not been validated in the target guest. |
+| Intune packaging | Builds `.intunewin` only after the current SYSTEM evidence gate passes; it does not upload or deploy applications. |
+
+These observations are not portable verification records. Run `Get-PipelineStatus.ps1` and inspect the current queue and artifact-bound evidence for the actual environment; mock-only tests do not establish a VM pass.
+
+To leave problem apps out of a run, select only approved IDs instead of editing the queue or using an unfiltered bulk command:
+
+```powershell
+$Selected = @('Git.Git', 'VideoLAN.VLC') # replace with the apps intentionally included
+.\scripts\Invoke-FullPipeline.ps1 -WingetId $Selected -ContinueOnError -VmName '<VM>' -CheckpointName '<checkpoint>'
+```
+
+This is an inclusion list, not an exclusion flag. It does not override version approval or safety gates. Do not start Phase 4 until the specific checkpoint restore is authorized and all guest installer activity and retained tasks are resolved.
+
 ## Running the Pipeline: Bulk vs. Individual App Modes
 
 Every stage (`Check-WingetApp.ps1` through `New-IntuneWinPackage.ps1`) supports both **bulk queue processing** and **single-application targeting**.

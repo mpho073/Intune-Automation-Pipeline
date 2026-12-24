@@ -11,7 +11,7 @@ Documented root causes and permanent fixes resolved during pipeline engineering.
 ## Pattern 2: Silent MSI Install Hangs Indefinitely During VM Validation
 - **Symptom:** `Invoke-LocalVMValidation.ps1` stalls on `Running silent Install & registry check...` for `.msi` installers while `.exe` installers pass.
 - **Root Cause:** Passing single-quoted PowerShell subexpressions (`'$(Join-Path ...)'`) to `msiexec.exe` passes literal unexpanded text, causing `msiexec.exe` to pop up an interactive usage dialog in the background session.
-- **Fix:** Use PSADT v4 native `Start-ADTMsiProcess -Action 'Install' -FilePath '<Installer.msi>'` and `Start-ADTMsiProcess -Action 'Uninstall' -ProductCode '{GUID}'` in `New-PsadtPackage.ps1`. Phase 4 applies the app's positive `validationTimeoutSeconds` to both install and uninstall (default: 300 seconds) and terminates a process that exceeds it.
+- **Fix:** Use PSADT v4 native `Start-ADTMsiProcess -Action 'Install' -FilePath '<Installer.msi>'` and `Start-ADTMsiProcess -Action 'Uninstall' -ProductCode '{GUID}'` in `New-PsadtPackage.ps1`. Phase 4 applies the app's positive `validationTimeoutSeconds` to each wrapper (default: 300 seconds). A timeout preserves the task and potentially active process for inspection; it does not deliberately terminate the installer.
 - **Applicable Apps:** All `.msi` packages (`7-Zip`, `VLC`, `Notepad++`, `PuTTY`).
 
 ## Pattern 3: Detection Candidate Does Not Match Runtime Installation

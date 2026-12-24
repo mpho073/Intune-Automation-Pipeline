@@ -13,6 +13,7 @@
 
 /scripts/*
 !/scripts/*.ps1
+!/scripts/VmSessionNative.cs
 !/scripts/README.md
 /tests/*
 !/tests/*.ps1

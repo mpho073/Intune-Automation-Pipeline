@@ -36,3 +36,5 @@ The queue and artifacts change after each phase; fixed counts in an audit become
 ## Runtime limitations
 
 Phase 4 does not yet support a real user-session test and Phase 5 cannot release user-scope apps. Inspect the current per-app report rather than treating an untested application as a failure.
+
+An Xmind user-scope session inventory is informational only and does not establish a validation pass. A WinMerge diagnostic observed SYSTEM install and uninstall, but is not a Phase 4 pass. Dell Display and Peripheral Manager is deferred: its diagnostic uninstall continued after wrapper exit and left directories after registry entries disappeared. Its longer settle interval is covered by isolated tests, not a new VM validation. Do not treat either app as release-ready; inspect current artifact-bound evidence instead of relying on historical flags. Diagnostic registry checks are not exhaustive filesystem cleanup checks.

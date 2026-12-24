@@ -82,14 +82,70 @@ __BODY__
             [System.IO.File]::WriteAllText((Join-Path $ScriptsDir $PhaseFiles[$Phase - 1]), $Content)
         }
         $Failure = ''
-        try { & $PipelinePath -WingetId 'Test.Package' -ContinueOnError *>&1 | Out-Null }
+        try { & $PipelinePath -WingetId 'Test.Package' *>&1 | Out-Null }
         catch { $Failure = $_.Exception.Message }
         Assert-True ($Failure -match "Pipeline stopped after Phase $FailingPhase failed") "incomplete Phase $FailingPhase stops orchestration"
-        Assert-True ((Get-Content -LiteralPath (Join-Path $MarkerDir "phase$FailingPhase.txt") -Raw) -match 'continue=True') "Phase $FailingPhase receives the continue option"
+        Assert-True ((Get-Content -LiteralPath (Join-Path $MarkerDir "phase$FailingPhase.txt") -Raw) -match 'continue=False') "Phase $FailingPhase remains fail-fast by default"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $MarkerDir 'phase5.txt'))) "Phase 5 never runs after incomplete Phase $FailingPhase"
     }
 
-    Write-Output 'PASS: the full pipeline stops after onboarding, wrapping, or VM-validation failures and forwards bulk continuation.'
+    $Apps = @()
+    foreach ($Number in 1..5) {
+        $Apps += [pscustomobject]@{ wingetId="Test.Bad$Number"; folderName="Bad$Number"; discovery=[pscustomobject]@{status='Current'} }
+    }
+    $Apps += [pscustomobject]@{ wingetId='Test.Good'; folderName='Good'; discovery=[pscustomobject]@{status='Current'} }
+    [pscustomobject]@{apps=$Apps} | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $QueuePath -Encoding UTF8
+    $IsolatedPhase = @'
+[CmdletBinding()]
+param([string[]]$WingetId, [string[]]$AppFolderName, [string]$VmName, [string]$CheckpointName, [string]$CheckpointId, [switch]$AllowVmPowerOff, [switch]$SkipVerified, [switch]$ContinueOnError, [switch]$Force)
+$key = "$($WingetId[0])|__PHASE__"
+$global:FixtureTrace.Add($key)
+if ($global:FixtureFailures.ContainsKey($key)) { throw $global:FixtureFailures[$key] }
+'@
+    foreach ($Phase in 1..5) {
+        [IO.File]::WriteAllText((Join-Path $ScriptsDir $PhaseFiles[$Phase - 1]), $IsolatedPhase.Replace('__PHASE__', [string]$Phase))
+    }
+    $global:FixtureTrace = [Collections.Generic.List[string]]::new()
+    $global:FixtureFailures = @{
+        'Test.Bad1|1'='discovery failed'
+        'Test.Bad2|2'='download failed'
+        'Test.Bad3|3'='wrapper blocked'
+        'Test.Bad4|4'="VM validation failed for 'Bad4': detection mismatch."
+        'Test.Bad5|5'='release blocked'
+    }
+    $Failure = ''
+    try { & $PipelinePath -ContinueOnError *>&1 | Out-Null } catch { $Failure = $_.Exception.Message }
+    Assert-True ($Failure -match 'Full pipeline incomplete: 5 app') 'mixed app failures produce a non-success aggregate'
+    foreach ($Number in 1..5) {
+        Assert-True ($global:FixtureTrace.Contains("Test.Bad$Number|$Number")) "failure at Phase $Number is attempted"
+        if ($Number -lt 5) { Assert-True (-not $global:FixtureTrace.Contains("Test.Bad$Number|$($Number+1)")) "failed Phase $Number prevents that app advancing" }
+    }
+    foreach ($Number in 1..5) { Assert-True ($global:FixtureTrace.Contains("Test.Good|$Number")) "eligible app reaches Phase $Number" }
+
+    foreach ($Message in @("SYSTEM validation stopped for 'Bad1': timed out; child processes may remain.", "SYSTEM validation stopped for 'Bad1': SYSTEM validation failed: Uninstall processes remained active after the cleanup timeout (300 seconds). Processes=[setup PID=456]; MSI execution active=False.", 'Unexpected VM transport failure')) {
+        $global:FixtureTrace.Clear()
+        $global:FixtureFailures = @{ 'Test.Bad1|4'=$Message }
+        $Failure = ''
+        try { & $PipelinePath -WingetId @('Test.Bad1','Test.Good') -ContinueOnError *>&1 | Out-Null } catch { $Failure = $_.Exception.Message }
+        Assert-True ($Failure -match 'Full pipeline incomplete: 2 app' -and
+            -not $global:FixtureTrace.Contains('Test.Bad1|5') -and -not $global:FixtureTrace.Contains('Test.Good|1')) 'unknown or unsafe VM state stops subsequent apps'
+    }
+    $global:FixtureTrace.Clear()
+    $global:FixtureFailures = @{ 'Test.Bad1|4'="Phase 4 blocked for 'Bad1': wrapper is stale." }
+    $Failure = ''
+    try { & $PipelinePath -WingetId @('Test.Bad1','Test.Good') -ContinueOnError *>&1 | Out-Null } catch { $Failure = $_.Exception.Message }
+    Assert-True ($Failure -match 'Full pipeline incomplete: 1 app' -and $global:FixtureTrace.Contains('Test.Good|5')) 'a preflight blocker does not prevent other apps from progressing'
+
+    $global:FixtureTrace.Clear()
+    $global:FixtureFailures = @{}
+    $Failure = ''
+    try { & $PipelinePath -WingetId @('Test.Good','Test.Missing') -ContinueOnError *>&1 | Out-Null } catch { $Failure = $_.Exception.Message }
+    Assert-True ($Failure -match 'Full pipeline incomplete: 1 app' -and $global:FixtureTrace.Contains('Test.Good|5')) 'a missing selection is reported while a known app completes'
+    $global:FixtureTrace.Clear()
+    & $PipelinePath -AppFolderName 'Good' -ContinueOnError *>&1 | Out-Null
+    Assert-True ($global:FixtureTrace.Count -eq 5 -and $global:FixtureTrace.Contains('Test.Good|5')) 'folder selection processes only the matching app'
+
+    Write-Output 'PASS: fail-fast defaults, per-app bulk isolation, aggregate failures, and unsafe VM stops.'
 } finally {
     Remove-Item -LiteralPath $TestRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
